@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="robots" content="noindex,nofollow">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Typed-data chainId check demo</title>
+<style>
+body{font-family:system-ui,sans-serif;margin:0;padding:0 16px 40px;max-width:980px}
+#banner{background:#b00020;color:#fff;font-weight:700;padding:12px 16px;margin:0 -16px 16px;font-size:16px}
+button{margin:4px 6px 4px 0;padding:6px 10px;font-size:14px}
+button:disabled{opacity:.45}
+.case{border:1px solid #ccc;border-radius:6px;padding:8px 12px;margin:10px 0}
+.case h4{margin:4px 0}
+.note{color:#444;font-size:13px}
+pre{background:#f4f4f4;padding:8px;white-space:pre-wrap;word-break:break-all;font-size:12px}
+.res{font-family:ui-monospace,monospace;font-size:12px;word-break:break-all}
+</style>
+</head>
+<body>
+<div id="banner">Security research demo for a reported wallet bug. Do not sign anything here with a real wallet.</div>
+<h3>EIP-712 domain.chainId check: string vs object requests</h3>
+<p class="note">Every payload on this page is harmless by construction: the spender is the burn address
+0x000000000000000000000000000000000000dEaD, every deadline / expiration / sigDeadline is 1 (1970-01-01, already expired),
+amounts are 0 and nonces are values a real account cannot reach (Permit2 nonce 2^48-1, DAI nonce 2^256-1).
+Nothing is sent on page load. Buttons work only when the URL has <code>?demo=1</code>.</p>
+<p id="gate" class="note"></p>
+<div><button id="connect">Connect wallet (eth_requestAccounts)</button> account: <span id="acct" class="res">-</span></div>
+
+<div class="case"><h4>A. Permit2 PermitSingle, Polygon (domain.chainId 137). Wallet on Ethereum (chain 1).</h4>
+<button id="p2_poly_string">Send as JSON string</button><button id="p2_poly_object">Send as object</button></div>
+
+<div class="case"><h4>B. DAI permit, Ethereum (domain.chainId 1). Wallet on BNB Smart Chain (chain 56).</h4>
+<button id="dai_eth_string">Send as JSON string</button><button id="dai_eth_object">Send as object</button></div>
+
+<div class="case"><h4>C. Permit2 PermitBatch, Polygon (domain.chainId 137), USDC + USDC.e + WETH. Wallet on BNB Smart Chain (chain 56).</h4>
+<button id="p2_batch_object">Send as object</button></div>
+
+<div class="case"><h4>D. Active-chain probe (domain.chainId 999999, string). The wallet's refusal names its active chain.</h4>
+<button id="probe_string">Send as JSON string</button></div>
+
+<h4>Log (request payload and the wallet's response)</h4>
+<pre id="log"></pre>
+
+<script>
+(function () {
+  'use strict';
+  var ENABLED = new URLSearchParams(location.search).get('demo') === '1';
+  var DEAD = '0x000000000000000000000000000000000000dEaD';
+  var PERMIT2 = '0x000000000022D473030F116dDEE9F6B43aC78BA3';
+  var USDC_POLY = '0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359';
+  var USDCE_POLY = '0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174';
+  var WETH_POLY = '0x7ceB23fD6bC0adD59E62ac25578270cFf1b9f619';
+  var DAI_ETH = '0x6B175474E89094C44Da98b954EedeAC495271d0F';
+  var EXPIRED = 1;                                   // 1970-01-01T00:00:01Z
+  var NONCE48 = '281474976710655';                   // 2^48-1, Permit2 nonce a real account cannot reach
+  var NONCE256 = '115792089237316195423570985008687907853269984665640564039457584007913129639935'; // 2^256-1
+  var account = null;
+  window.__demoLog = [];
+
+  function prov() { return window.ethereum || (window.coin98 && window.coin98.provider); }
+  function out(o) { document.getElementById('log').textContent += JSON.stringify(o, null, 1) + '\n\n'; }
+
+  function permit2Domain(chainId) {
+    return { name: 'Permit2', chainId: chainId, verifyingContract: PERMIT2 };
+  }
+  var D_PERMIT2 = [{ name: 'name', type: 'string' }, { name: 'chainId', type: 'uint256' }, { name: 'verifyingContract', type: 'address' }];
+  var T_DETAILS = [{ name: 'token', type: 'address' }, { name: 'amount', type: 'uint160' }, { name: 'expiration', type: 'uint48' }, { name: 'nonce', type: 'uint48' }];
+
+  function permit2Single(chainId, token) {
+    return {
+      types: { EIP712Domain: D_PERMIT2,
+        PermitSingle: [{ name: 'details', type: 'PermitDetails' }, { name: 'spender', type: 'address' }, { name: 'sigDeadline', type: 'uint256' }],
+        PermitDetails: T_DETAILS },
+      primaryType: 'PermitSingle', domain: permit2Domain(chainId),
+      message: { details: { token: token, amount: '0', expiration: EXPIRED, nonce: NONCE48 }, spender: DEAD, sigDeadline: EXPIRED }
+    };
+  }
+  function permit2Batch(chainId, tokens) {
+    return {
+      types: { EIP712Domain: D_PERMIT2,
+        PermitBatch: [{ name: 'details', type: 'PermitDetails[]' }, { name: 'spender', type: 'address' }, { name: 'sigDeadline', type: 'uint256' }],
+        PermitDetails: T_DETAILS },
+      primaryType: 'PermitBatch', domain: permit2Domain(chainId),
+      message: { details: tokens.map(function (t) { return { token: t, amount: '0', expiration: EXPIRED, nonce: NONCE48 }; }),
+        spender: DEAD, sigDeadline: EXPIRED }
+    };
+  }
+  function daiPermit(chainId, holder) {
+    return {
+      types: { EIP712Domain: [{ name: 'name', type: 'string' }, { name: 'version', type: 'string' }, { name: 'chainId', type: 'uint256' }, { name: 'verifyingContract', type: 'address' }],
+        Permit: [{ name: 'holder', type: 'address' }, { name: 'spender', type: 'address' }, { name: 'nonce', type: 'uint256' }, { name: 'expiry', type: 'uint256' }, { name: 'allowed', type: 'bool' }] },
+      primaryType: 'Permit', domain: { name: 'Dai Stablecoin', version: '1', chainId: chainId, verifyingContract: DAI_ETH },
+      message: { holder: holder, spender: DEAD, nonce: NONCE256, expiry: EXPIRED, allowed: true }
+    };
+  }
+
+  var CASES = {
+    p2_poly_string: function (a) { return [permit2Single(137, USDC_POLY), false]; },
+    p2_poly_object: function (a) { return [permit2Single(137, USDC_POLY), true]; },
+    dai_eth_string: function (a) { return [daiPermit(1, a), false]; },
+    dai_eth_object: function (a) { return [daiPermit(1, a), true]; },
+    p2_batch_object: function (a) { return [permit2Batch(137, [USDC_POLY, USDCE_POLY, WETH_POLY]), true]; },
+    probe_string: function (a) { var t = permit2Single(999999, USDC_POLY); return [t, false]; }
+  };
+
+  async function connect() {
+    if (!ENABLED) return;
+    var p = prov();
+    if (!p) { out({ error: 'no injected provider' }); return; }
+    try {
+      var accts = await p.request({ method: 'eth_requestAccounts' });
+      account = accts && accts[0];
+      document.getElementById('acct').textContent = account || '-';
+      var e = { step: 'connect', origin: location.origin, response: { ok: accts } };
+      window.__demoLog.push(e); out(e);
+    } catch (err) {
+      var e2 = { step: 'connect', origin: location.origin, response: { err: String(err && err.message || err) } };
+      window.__demoLog.push(e2); out(e2);
+    }
+  }
+
+  async function send(id) {
+    if (!ENABLED) return;
+    if (!account) { out({ error: 'connect first' }); return; }
+    var c = CASES[id](account), td = c[0], asObject = c[1];
+    var entry = { step: id, origin: location.origin, method: 'eth_signTypedData_v4', encoding: asObject ? 'object' : 'string',
+      account: account, typed_data: td, sent_at: new Date().toISOString() };
+    try {
+      var sig = await prov().request({ method: 'eth_signTypedData_v4', params: [account, asObject ? td : JSON.stringify(td)] });
+      entry.response = { ok: sig };
+    } catch (err) {
+      entry.response = { err: String(err && err.message || err) };
+    }
+    window.__demoLog.push(entry); out(entry);
+  }
+
+  var buttons = document.querySelectorAll('button');
+  for (var i = 0; i < buttons.length; i++) buttons[i].disabled = !ENABLED;
+  document.getElementById('gate').textContent = ENABLED
+    ? 'Demo mode on (?demo=1). A request is sent only when you click a button.'
+    : 'Demo mode off: buttons are disabled. Add ?demo=1 to the URL to enable them. Nothing has been sent.';
+  document.getElementById('connect').addEventListener('click', connect);
+  Object.keys(CASES).forEach(function (id) {
+    document.getElementById(id).addEventListener('click', function () { send(id); });
+  });
+})();
+</script>
+</body>
+</html>
